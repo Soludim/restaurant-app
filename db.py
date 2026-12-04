@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS reviews (
     theme       TEXT    NOT NULL,
     analyzed_by TEXT    NOT NULL,
     created_at  TEXT    NOT NULL,
+    embedding       BLOB,   -- the review's meaning as numbers (for semantic search); NULL = not yet made
+    embedding_model TEXT,   -- which model made it (vectors from different models can't be compared)
     UNIQUE (order_id, item_id)  -- one review per item per order
 );
 CREATE INDEX IF NOT EXISTS idx_reviews_item ON reviews(item_id);
@@ -60,6 +62,11 @@ def init_db():
     """Create the tables if they do not exist yet. Safe to call on every run."""
     with closing(_connect()) as conn, conn:
         conn.executescript(SCHEMA)
+        # Databases made before semantic search have no embedding columns: add them.
+        existing = {row["name"] for row in conn.execute("PRAGMA table_info(reviews)")}
+        for column, kind in (("embedding", "BLOB"), ("embedding_model", "TEXT")):
+            if column not in existing:
+                conn.execute(f"ALTER TABLE reviews ADD COLUMN {column} {kind}")
 
 
 def save_order(details, lines, total):
@@ -123,16 +130,20 @@ def find_order_items(order_id, phone):
     return order["items"]
 
 
-def save_review(order_id, item_id, item_name, rating, text, analysis, analyzed_by):
-    """Save one review with its classification (a reviews.ReviewAnalysis). Returns the review id."""
+def save_review(order_id, item_id, item_name, rating, text, analysis, analyzed_by,
+                embedding=None, embedding_model=None):
+    """Save one review with its classification (a reviews.ReviewAnalysis). Returns the review id.
+    embedding is optional bytes (see review_search); if missing it is filled in later."""
     try:
         with closing(_connect()) as conn, conn:
             cursor = conn.execute(
                 "INSERT INTO reviews (order_id, item_id, item_name, rating, text, sentiment, "
-                "theme, analyzed_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "theme, analyzed_by, created_at, embedding, embedding_model) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (order_id, item_id, item_name, rating, text, analysis.sentiment.value,
                  analysis.theme.value, analyzed_by,
-                 datetime.now(timezone.utc).isoformat(timespec="seconds")),
+                 datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 embedding, embedding_model if embedding else None),
             )
             return cursor.lastrowid
     except sqlite3.IntegrityError as error:
@@ -141,9 +152,33 @@ def save_review(order_id, item_id, item_name, rating, text, analysis, analyzed_b
         raise
 
 
+_REVIEW_COLUMNS = ("id, order_id, item_id, item_name, rating, text, sentiment, theme, "
+                   "analyzed_by, created_at")  # everything except the bulky embedding
+
+
+def set_review_embedding(review_id, embedding, embedding_model):
+    """Store (or replace) a review's embedding."""
+    with closing(_connect()) as conn, conn:
+        conn.execute("UPDATE reviews SET embedding = ?, embedding_model = ? WHERE id = ?",
+                     (embedding, embedding_model, review_id))
+
+
+def reviews_for_search(item_id=None, sentiment=None):
+    """Reviews with their embeddings, for semantic search. Newest first."""
+    sql, params = f"SELECT {_REVIEW_COLUMNS}, embedding, embedding_model FROM reviews WHERE 1 = 1", []
+    if item_id:
+        sql += " AND item_id = ?"
+        params.append(item_id)
+    if sentiment:
+        sql += " AND sentiment = ?"
+        params.append(sentiment)
+    with closing(_connect()) as conn:
+        return [dict(row) for row in conn.execute(sql + " ORDER BY id DESC", params).fetchall()]
+
+
 def list_reviews(item_id=None, sentiment=None, limit=50):
     """Newest reviews first, optionally filtered by item and/or sentiment."""
-    sql, params = "SELECT * FROM reviews WHERE 1 = 1", []
+    sql, params = f"SELECT {_REVIEW_COLUMNS} FROM reviews WHERE 1 = 1", []
     if item_id:
         sql += " AND item_id = ?"
         params.append(item_id)

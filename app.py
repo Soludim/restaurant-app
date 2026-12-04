@@ -5,8 +5,10 @@ from pydantic import ValidationError
 
 import db
 import menu
+import review_search
 import reviews
 from gemini_assistant import chat_with_waiter, classify_review
+from gemini_client import EMBEDDING_MODEL
 
 RESTAURANT_NAME = "Sandra Chuks Kitchen"
 
@@ -209,16 +211,30 @@ with tab_reviews:
         st.caption("What people talk about")
         st.bar_chart(pd.Series({reviews.THEME_LABELS[reviews.Theme(t)]: n for t, n in stats["themes"].items()}))
 
+    # --- Search by meaning (e.g. "slow delivery" also finds "the rider took over an hour") ---
+    search_text = st.text_input("🔎 Search reviews by meaning", max_chars=review_search.MAX_QUERY_CHARS,
+                                placeholder="e.g. spicy and flavourful, slow delivery, good value")
+    searching = bool(search_text.strip())
+    if searching:
+        with st.spinner("Searching..."):
+            saved_reviews, search_mode = review_search.search_reviews(
+                search_text, chosen_item, chosen_sentiment, k=10)
+        if search_mode == "keyword":
+            st.caption("Smart search is unavailable right now, so this is a plain word match.")
+    else:
+        saved_reviews = db.list_reviews(chosen_item, chosen_sentiment)
+
     # --- The reviews ---
-    saved_reviews = db.list_reviews(chosen_item, chosen_sentiment)
     if not saved_reviews:
-        st.info("No reviews yet. Order something, then tell us what you thought!")
+        st.info("No reviews match that search." if searching
+                else "No reviews yet. Order something, then tell us what you thought!")
     for row in saved_reviews:
         review = reviews.Review.model_validate(row)
         with st.container(border=True):
+            match = f"  ·  🎯 {row['score']:.0%} match" if searching and search_mode == "semantic" else ""
             st.write(f"{'⭐' * review.rating} **{review.item_name}**  ·  "
                      f"{reviews.SENTIMENT_EMOJI[review.sentiment]} {review.sentiment.value.title()}  ·  "
-                     f"🏷️ {reviews.THEME_LABELS[review.theme]}")
+                     f"🏷️ {reviews.THEME_LABELS[review.theme]}{match}")
             st.text(review.text)  # plain text, so customers cannot post links or images
 
     # --- Write a review (only for people with a real order: order number + phone number) ---
@@ -253,10 +269,12 @@ with tab_reviews:
                 else:
                     with st.spinner("Reading your review..."):
                         analysis, source = classify_review(submission.text, submission.rating)
+                        embedding = review_search.embed_review(submission.text)  # None if unavailable
                     item = next(i for i in review_order["items"] if i["item_id"] == item_id)
                     try:
                         db.save_review(submission.order_number, item_id, item["item_name"],
-                                       submission.rating, submission.text, analysis, source)
+                                       submission.rating, submission.text, analysis, source,
+                                       embedding=embedding, embedding_model=EMBEDDING_MODEL)
                     except db.DuplicateReview:
                         st.error("You've already reviewed this dish on this order.")
                     except Exception as error:

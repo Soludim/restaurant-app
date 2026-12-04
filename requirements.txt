@@ -65,6 +65,7 @@ numpy==2.5.5
     # via
     #   pandas
     #   pydeck
+    #   restaurant-app
     #   streamlit
 packaging==26.4
     # via
