@@ -15,6 +15,10 @@ import menu
 
 load_dotenv()  # reads GEMINI_API_KEY from the .env file
 MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+FALLBACK_MODEL = os.getenv("GEMINI_FALLBACK_MODEL", "gemini-3.5-flash-lite")
+REQUEST_TIMEOUT_SECONDS = 20
+# Main model first; the fallback is only used if the main one errors or times out.
+MODELS_TO_TRY = [MODEL] if FALLBACK_MODEL == MODEL else [MODEL, FALLBACK_MODEL]
 
 
 def build_system_prompt():
@@ -72,17 +76,26 @@ def chat_with_waiter(cart, history, user_message):
     ]
     contents.append(types.Content(role="user", parts=[types.Part(text=user_message)]))
 
-    try:
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=MODEL,
-            contents=contents,
-            config=types.GenerateContentConfig(
-                system_instruction=build_system_prompt(),
-                # Passing Python functions = the SDK runs them automatically when Gemini asks.
-                tools=[add_to_cart_tool, remove_from_cart_tool, get_cart_tool],
-            ),
-        )
-        return response.text or "Sorry, I didn't catch that. Could you say it again?"
-    except Exception as error:  # keep the app alive if the API fails
-        return f"Sorry, I'm having trouble right now. ({error})"
+    # Fail fast instead of hanging: short timeout and no SDK-level retries.
+    # If the main model is overloaded (503) or slow, we try the fallback model.
+    client = genai.Client(
+        api_key=api_key,
+        http_options=types.HttpOptions(
+            timeout=REQUEST_TIMEOUT_SECONDS * 1000,  # milliseconds
+            retry_options=types.HttpRetryOptions(attempts=1),
+        ),
+    )
+    config = types.GenerateContentConfig(
+        system_instruction=build_system_prompt(),
+        # Passing Python functions = the SDK runs them automatically when Gemini asks.
+        tools=[add_to_cart_tool, remove_from_cart_tool, get_cart_tool],
+    )
+
+    last_error = None
+    for model in MODELS_TO_TRY:
+        try:
+            response = client.models.generate_content(model=model, contents=contents, config=config)
+            return response.text or "Sorry, I didn't catch that. Could you say it again?"
+        except Exception as error:  # keep the app alive if the API fails
+            last_error = error
+    return f"Sorry, I'm having trouble right now. Please try again in a moment. ({last_error})"
