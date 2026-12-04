@@ -1,0 +1,9 @@
+[project]
+name = "restaurant-app"
+version = "0.1.0"
+requires-python = ">=3.15"
+dependencies = [
+    "google-genai>=3.7.0",
+    "python-dotenv>=1.2.4",
+    "streamlit>=1.68.0",
+]

@@ -1,0 +1,88 @@
+﻿"""gemini_assistant.py - the AI waiter, powered by Google Gemini (google-genai SDK).
+
+How "real" cart changes work: we give Gemini a few Python functions (tools).
+When the customer says "add two jollof", Gemini CALLS add_to_cart_tool(...),
+our Python code changes the real cart, and Gemini then tells the customer what happened.
+Gemini never calculates prices - the tools return totals worked out by Python.
+"""
+import os
+
+from dotenv import load_dotenv
+from google import genai
+from google.genai import types
+
+import menu
+
+load_dotenv()  # reads GEMINI_API_KEY from the .env file
+MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+
+
+def build_system_prompt():
+    """Instructions for Gemini, including the real menu so it can't invent items."""
+    menu_text = "\n".join(
+        f"- id: {i['id']} | {i['name']} | {menu.format_price(i['price'])} | "
+        f"{i['description']} Ingredients: {i['ingredients']}"
+        for i in menu.MENU
+    )
+    return f"""You are a friendly, polite waiter at a Ghanaian restaurant called Sandra Chuks Kitchen.
+Keep replies short and warm.
+
+MENU (this is the ONLY food we sell):
+{menu_text}
+
+RULES:
+- Only talk about and recommend items from the menu above. If asked for something else, say we don't have it and suggest a menu item.
+- To add items to the cart you MUST call add_to_cart_tool. To remove, call remove_from_cart_tool. For totals or the order summary, call get_cart_tool. Never claim you changed the cart without calling a tool.
+- Never calculate prices yourself. Always quote prices and totals returned by the tools (or listed in the menu).
+- You cannot place the order. When the customer is ready, tell them to open the 'Cart & Checkout' tab, enter their details and confirm.
+"""
+
+
+def chat_with_waiter(cart, history, user_message):
+    """Send one customer message to Gemini and return the waiter's reply.
+
+    cart         - the real cart dictionary (from st.session_state); tools change it
+    history      - earlier messages: [{"role": "user"/"assistant", "content": "..."}]
+    user_message - the new message from the customer
+    """
+    api_key = os.getenv("GEMINI_API_KEY")
+    if not api_key:
+        return "The assistant isn't set up yet: please add GEMINI_API_KEY to the .env file."
+
+    # --- Tools: plain Python functions Gemini can call. Docstrings tell it how. ---
+    def add_to_cart_tool(item_id: str, quantity: int = 1) -> dict:
+        """Add a menu item to the customer's cart. item_id must be an id from the menu."""
+        ok, message = menu.add_to_cart(cart, item_id, quantity)
+        return {"success": ok, "message": message, "cart": menu.cart_summary_text(cart)}
+
+    def remove_from_cart_tool(item_id: str, quantity: int = 0) -> dict:
+        """Remove an item from the cart. Use quantity 0 to remove the whole item."""
+        ok, message = menu.remove_from_cart(cart, item_id, quantity or None)
+        return {"success": ok, "message": message, "cart": menu.cart_summary_text(cart)}
+
+    def get_cart_tool() -> dict:
+        """Get the current cart contents and the total price."""
+        return {"cart": menu.cart_summary_text(cart)}
+
+    # Rebuild the conversation so Gemini remembers what was said earlier.
+    contents = [
+        types.Content(role="user" if m["role"] == "user" else "model",
+                      parts=[types.Part(text=m["content"])])
+        for m in history
+    ]
+    contents.append(types.Content(role="user", parts=[types.Part(text=user_message)]))
+
+    try:
+        client = genai.Client(api_key=api_key)
+        response = client.models.generate_content(
+            model=MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                system_instruction=build_system_prompt(),
+                # Passing Python functions = the SDK runs them automatically when Gemini asks.
+                tools=[add_to_cart_tool, remove_from_cart_tool, get_cart_tool],
+            ),
+        )
+        return response.text or "Sorry, I didn't catch that. Could you say it again?"
+    except Exception as error:  # keep the app alive if the API fails
+        return f"Sorry, I'm having trouble right now. ({error})"
